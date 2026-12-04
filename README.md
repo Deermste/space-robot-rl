@@ -1,322 +1,308 @@
-# Benchmarking Deep Reinforcement Learning for Free-Floating Space Robot Control
-
-**Comparative evaluation of six deep RL algorithms for Cartesian path tracking of a free-floating space manipulator in MATLAB/Simulink, with runtime safety monitors and an offline torque-bound check.**
-
----
-
-## Overview
-
-This project investigates continuous-action deep reinforcement learning (RL) for controlling a free-floating space robot manipulator. A 4-DOF arm mounted on an unactuated spacecraft base must track a desired end-effector trajectory while keeping the base attitude disturbance small. The difficulty comes from the dynamic coupling between arm and base: with the thrusters off, every arm motion rotates and translates the base because momentum is conserved.
-
-![Result video](Figures/result_of_rl_controlled_space_robot.gif)
-*Optimized PPO agent controlling the free-floating space robot on the circular trajectory, with reference and actual end-effector paths. The animation was recorded with an earlier version of the model (before the mass correction described below).*
-
-Six RL algorithms from the MATLAB Reinforcement Learning Toolbox are benchmarked under identical conditions:
-
-| Algorithm | Type | Policy |
-|-----------|------|--------|
-| **PPO** (Proximal Policy Optimization) | On-policy | Stochastic |
-| **TRPO** (Trust Region Policy Optimization) | On-policy | Stochastic |
-| **PG** (Policy Gradient / REINFORCE) | On-policy | Stochastic |
-| **DDPG** (Deep Deterministic Policy Gradient) | Off-policy | Deterministic |
-| **TD3** (Twin Delayed DDPG) | Off-policy | Deterministic |
-| **SAC** (Soft Actor-Critic) | Off-policy | Stochastic |
-
-All six agents are trained with the MATLAB default hyperparameters, and PPO additionally with an optimized configuration found by Bayesian optimization. Each configuration is trained with **10 seeds** (70 runs of 1000 episodes).
-
-**Main result.** With default hyperparameters, only **TRPO** completed all ten runs without a terminated evaluation episode. The other default agents aborted 40 to 80 % of their evaluation episodes because of joint-limit violations or contacts. The **optimized PPO** agent also completed all ten runs and reached the lowest mean squared tracking error (K2 = 0.0041 compared with 0.0145 for TRPO). On the seed level, this difference was not significant (Mann–Whitney, p = 0.089). Only the difference in the base orientation error reached the 5 % level (p = 0.045).
-
-## Background & Motivation
-
-Free-floating space robots operate in microgravity with their thrusters turned off. Unlike terrestrial robots with a fixed base, any manipulator motion moves the spacecraft base. This makes end-effector trajectory tracking harder:
-
-- **Dynamic coupling**: arm motions induce base attitude disturbance, which in turn shifts the end-effector away from the target
-- **No external forces**: the base is not stabilized by thrusters (to conserve fuel and avoid exciting structural dynamics)
-- **Model-based control**: depends on accurate inertial parameters, which are uncertain in practice
-- **Data scarcity**: labeled data from actual space operations is limited
-
-RL learns a control policy from interaction with a simulation. This project uses a Simscape Multibody model and compares how reliably different RL algorithms learn such a policy under the same conditions.
-
-## Key Contributions
-
-1. **Systematic RL algorithm comparison**: six continuous-action RL algorithms evaluated on the same task under identical conditions, with 10 seeds per configuration and a separate report of robustness (abort rate over all runs) and performance (KPIs over the successful runs)
-2. **Safety monitoring**: runtime monitors for collisions and joint limits that terminate the episode, a momentum monitor as a physical consistency check, and an offline torque-bound check with Simulink Design Verifier on a simplified model
-3. **Simulation environment**: MATLAB/Simulink environment with a URDF-based Simscape Multibody model and zero gravity, with optional sensor noise, joint disturbance torques, reduced torque limits, and scaled inertial parameters for stress tests
-4. **PPO optimization and further studies**: optimized PPO configuration (actor and critic with 2 × 128 ReLU units, tuned learning rates and PPO settings), reward ablation, reward sensitivity, stress tests, and a second reference path
-
-## System Architecture
-
-### Robot Model
-
-The robot consists of a cuboid spacecraft base with a 4-DOF serial manipulator arm. The kinematic and inertial properties are defined in `SpaceRobot.urdf` and imported into Simscape Multibody. The base is connected to the world frame through an unactuated 6-DOF joint, which allows free translation and rotation. Gravity is set to zero.
-
-| Body | Mass | Principal moments of inertia |
-|------|:----:|:----------------------------:|
-| Base | 30 kg | 6 kg m² |
-| Each arm link | 2 kg | 0.2 kg m² (about the center of mass) |
-
-These are the totals of each body. In the Simulink model, part of the mass sits in the visual geometry blocks, so `setupSpaceRobotEnv` splits the totals between the inertia and the geometry blocks (`benchmarkConfig`, `cfg.version = 2`). Agent files of the earlier configuration are converted by `upgradeConfig`.
+<h1 align="center">Benchmarking Deep Reinforcement Learning With Runtime Safety Monitoring for Cartesian Path Tracking of Free-Floating Space Robot Manipulators</h1>
 
 <p align="center">
-  <img src="Figures/Spacerobot_slx.png" alt="Simulink Model Overview" width="90%"/>
-  <br/>
-  <em>Overview of the Simulink closed-loop simulation with robot dynamics, RL agent, reward computation, and safety monitoring (screenshot of an earlier model version).</em>
+  <b>Patrick S. Ermisch</b> &nbsp;·&nbsp; <b>Eric Guiffo Kaigom</b><br/>
+  Frankfurt University of Applied Sciences, Germany<br/>
+  <i>IEEE Access</i>, 2026 &nbsp;·&nbsp; open access &nbsp;·&nbsp; <a href="https://doi.org/10.1109/ACCESS.2026.3757296">doi:10.1109/ACCESS.2026.3757296</a>
 </p>
-
-### Observation Space (23 dimensions)
-
-| Component | Dimensions | Description |
-|-----------|:----------:|-------------|
-| End-effector position error | 3 | Cartesian tracking error (m) |
-| End-effector velocity error | 3 | Velocity tracking error (m/s) |
-| Base linear velocity | 3 | Translational disturbance (m/s) |
-| Base angular velocity | 3 | Rotational disturbance (rad/s) |
-| Joint positions | 4 | Arm configuration (rad) |
-| Joint velocities | 4 | Arm motion (rad/s) |
-| Base orientation error | 3 | Attitude deviation |
-
-### Action Space (4 dimensions)
-
-Continuous joint torques for the four revolute joints, limited to ±τ_max = ±2 N m.
-
-### Reward Function
-
-The reward at each step combines a progress term, a proximity bonus, and a weighted cost:
-
-```
-r_t = (1/C) * (r_progress + r_bonus - cost),   C = 500
-```
-
-The cost penalizes:
-- End-effector position error (W_p = 150)
-- End-effector velocity error (W_v = 25)
-- Base orientation error (W_ori = 200)
-- Base angular velocity (W_wb = 8)
-- Base linear velocity (W_vb = 2)
-- Joint torque magnitude (W_u = 0.02)
-- Torque rate (W_d = 0.06)
-
-An episode is terminated early on a contact, a joint-limit violation, an end-effector error above 10 m, or a NaN/Inf value. The agent then receives −1 for the terminal step and for every remaining step, r_fail = −(N − k + 1) with N = 85.
-
-### Safety Monitors
-
-- **Collision monitor**: computes the minimum distance between non-adjacent bodies from the URDF collision geometry at every agent step. Below d_safe = 2 cm, a warning is raised and logged. On a detected contact, all joint torques are set to zero and the episode is terminated.
-- **Joint limits**: joint 1 is limited to ±85°, joints 2 to 4 to ±170°. A violation terminates the episode with the penalty above.
-- **Momentum monitor**: logs the total linear momentum of the system as a physical consistency check. For TRPO and the optimized PPO agent it remained below 10⁻⁶ N s in all evaluation episodes, the other agents reached up to 4.3 × 10⁻⁴ N s.
-- **Torque-bound check (offline)**: Simulink Design Verifier found no counterexample for the property |τ_i| ≤ τ_max on a simplified verification model (`models/verify_tau.slx`), in which the plant is replaced by a worst-case abstraction.
-
-The runtime monitors detect violations and terminate the episode, they do not prove their absence. Closed-loop stability, task completion, and collision avoidance of the full Simscape model are not formally verified.
-
-## Results
-
-All values are from `results/benchmark_v2/analysis` (circular trajectory, nominal conditions). Each trained agent is evaluated deterministically on 31 episodes, one from the nominal initial pose and 30 from random initial joint angles within ±1°. A run (one seed) counts as **successful** if none of its 31 evaluation episodes is terminated.
-
-### Robustness (all 10 runs per configuration)
-
-| Configuration | Successful runs | Abort rate |
-|---------------|:---------------:|:----------:|
-| **TRPO** | **10/10** | **0.0 %** |
-| SAC | 6/10 | 40.0 % |
-| TD3 | 5/10 | 48.4 % |
-| DDPG | 4/10 | 51.6 % |
-| PPO | 3/10 | 70.0 % |
-| PG | 2/10 | 80.0 % |
-| **PPO (optimized)** | **10/10** | **0.0 %** |
-
-### Performance (mean ± std over the successful runs)
-
-| Configuration | Runs | K2: Mean squared EE error | K4: Mean base orientation error | T2: Training time (min) |
-|---------------|:----:|:-------------------------:|:-------------------------------:|:-----------------------:|
-| TRPO | 10 | 0.0145 ± 0.0196 | 0.026 ± 0.009 | 11.3 ± 0.7 |
-| SAC | 6 | 0.2168 ± 0.1098 | 0.145 ± 0.092 | 35.2 ± 0.4 |
-| TD3 | 5 | 0.0886 ± 0.0560 | 0.098 ± 0.080 | 29.1 ± 1.4 |
-| DDPG | 4 | 0.1599 ± 0.0919 | 0.353 ± 0.171 | 24.3 ± 0.2 |
-| PPO | 3 | 0.0134 ± 0.0081 | 0.050 ± 0.014 | 8.4 ± 0.7 |
-| PG | 2 | 0.0177 ± 0.0036 | 0.030 ± 0.011 | 6.9 ± 1.3 |
-| **PPO (optimized)** | 10 | **0.0041 ± 0.0023** | **0.021 ± 0.016** | 9.2 ± 0.6 |
-
-The KPI values are conditional on a successful run, so configurations with few successful runs are compared on a small sample. All nine KPIs and the statistical tests (Mann–Whitney on the seed level, Fisher's exact test for abort rates, Holm correction) are in `nominal_table2_full.csv`, `nominal_tests_kpi.csv`, and `nominal_tests_abort.csv`.
 
 <p align="center">
-  <img src="Figures/boxplot_K2.png" alt="Distribution of K2" width="70%"/>
-  <br/>
-  <em>Mean squared end-effector position error K2 of the successful runs of each configuration.</em>
+  <a href="https://ieeexplore.ieee.org/document/11812905">Paper</a> &nbsp;|&nbsp;
+  <a href="#citation">BibTeX</a> &nbsp;|&nbsp;
+  <a href="results/benchmark_v2/analysis/">Result tables</a> &nbsp;|&nbsp;
+  <a href="#6-reproducing-the-results">Reproduce</a> &nbsp;|&nbsp;
+  <a href="#5-limitations">Limitations</a>
 </p>
-
-### Further Studies
-
-- **Stress tests** (all 70 agents without retraining): sensor noise (std 0.005), torque limits reduced to 75 % and 30 %, a disturbance torque of 2 N m on joints 1 and 2 for 0.5 s, masses, inertias, and joint damping scaled by 1.5, and all perturbations combined. TRPO and the optimized PPO agent completed all runs under every condition.
-- **Piecewise-linear trajectory** (default PPO, optimized PPO, and TRPO retrained with 10 seeds, same hyperparameters and reward weights): the optimized PPO agent and TRPO completed all ten runs, the default PPO agent one. The optimized agent tracked the path more accurately than TRPO (K2 = 0.0059 compared with 0.0125, Mann–Whitney, p = 0.038).
-- **Reward ablation and sensitivity** (5 seeds per variant): W_p and W_ori have the largest effect. The order of TRPO, PPO, and SAC by K2 did not change when these weights were halved or doubled. Results are in `results/analysis_partC/`.
-
-#### End-Effector Trajectory: Default vs. Optimized PPO
 
 <p align="center">
-  <img src="Figures/soll_vs_ist_kreisbahn.png" alt="Trajectory Default PPO" width="48%"/>
-  <img src="Figures/soll_vs_ist_kreisbahn_opt.png" alt="Trajectory Optimized PPO" width="48%"/>
-  <br/>
-  <em>Reference and actual end-effector path in the XY plane from the nominal initial pose. Each panel shows the successful run with the median K2 of its configuration. Left: default PPO (seed 2). Right: optimized PPO (seed 0).</em>
+  <img src="Figures/readme/teaser.gif" alt="Tuned PPO agent tracking a half circle with a free-floating space robot" width="100%"/>
 </p>
 
-#### Training Curves: Default vs. Optimized PPO
+**Figure 1.** Tuned PPO policy tracking a half circle with the end effector of a free-floating space robot (seed 0, the run with the median accuracy of its configuration). (a) Simulation, rendered from the logged states; the dotted outline marks the base at $t = 0$. (b) End-effector tracking error. (c) Yaw angle of the unactuated base, which the policy keeps within ±1.5°.
+
+## Abstract
+
+With its thrusters switched off, a space robot has nothing to push against: every motion of the manipulator displaces and rotates the spacecraft base, and the end effector drifts away from its target. We study whether continuous-action deep reinforcement learning can learn Cartesian path tracking under this dynamic coupling, and how reliably. Six algorithms from the MATLAB Reinforcement Learning Toolbox (PPO, TRPO, PG, DDPG, TD3, SAC) are trained under identical conditions on a 4-DOF manipulator mounted on an unactuated base, simulated in Simscape Multibody, with ten seeds per configuration and runtime monitors for contacts and joint limits. With default hyperparameters, only TRPO completes all ten training runs without a terminated evaluation episode; the other agents fail in 40–80 % of the runs. A PPO configuration obtained by Bayesian optimization is equally reliable and attains the lowest tracking error, although the difference to TRPO is not significant on the seed level. Both reliable agents keep their success rate under sensor noise, reduced torque limits, disturbance torques, and perturbed inertial parameters without retraining.
+
+## 1. Problem formulation
+
+A free-floating space robot consists of a spacecraft base, which is not actuated, and a manipulator with joint angles $\mathbf{q}$. Without external forces and with zero initial momentum, conservation of linear and angular momentum couples the base twist $\boldsymbol{\nu}_b$ to the joint velocities, and the end-effector velocity follows from the generalized Jacobian $\mathbf{J}^*$ [1]:
+
+```math
+\mathbf{H}_b(\mathbf{q})\,\boldsymbol{\nu}_b + \mathbf{H}_{bm}(\mathbf{q})\,\dot{\mathbf{q}} = \mathbf{0}
+\quad\Longrightarrow\quad
+\dot{\mathbf{x}}_e = \underbrace{\left(\mathbf{J}_m - \mathbf{J}_b\,\mathbf{H}_b^{-1}\mathbf{H}_{bm}\right)}_{\mathbf{J}^*(\mathbf{q},\ \text{masses},\ \text{inertias})}\,\dot{\mathbf{q}} .
+```
+
+Unlike the Jacobian of a fixed-base robot, $\mathbf{J}^*$ depends on the masses and inertias of all bodies. Model-based controllers built on it therefore require accurate inertial parameters, which change with fuel consumption and grasped payloads, and they must avoid dynamic singularities whose location depends on the mass distribution [2]. Figure 3 illustrates the size of the effect for the robot studied here.
 
 <p align="center">
-  <img src="Figures/trainingsverlauf_ppo_default.png" alt="Training Default PPO" width="48%"/>
-  <img src="Figures/trainingsverlauf_ppo_optimized.png" alt="Training Optimized PPO" width="48%"/>
-  <br/>
-  <em>Episode rewards over ten seeds (moving average over 25 episodes per seed, mean over the seeds, and ± one standard deviation). Left: default PPO. Right: optimized PPO.</em>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Figures/readme/setup_dark.png"/>
+    <img src="Figures/readme/setup_light.png" alt="Problem setup" width="100%"/>
+  </picture>
 </p>
 
-## Project Structure
+**Figure 2.** Task (top view; base displacement and rotation exaggerated). The base ($m_b = 30$ kg, $I_b = 6$ kg m²) carries four revolute joints with parallel axes and links of length $l = 1$ m ($m_l = 2$ kg). The end effector $\mathbf{p}_e$ must follow a half circle $\mathbf{p}_\mathrm{ref}(t)$ with center $\mathbf{c}$ and radius $r = 0.5$ m in $T = 8.5$ s, starting from the stretched arm. The policy commands the joint torques $\tau_i$, $|\tau_i| \le 2$ N m; the base pose (position and yaw $\psi$ of frame $\{B\}$ relative to $\{W\}$) is not controlled.
 
-```
-space-robot-rl/
-|
-|-- SpaceRobot.slx                  # Main Simulink model (robot + RL environment + monitors)
-|-- SpaceRobot.urdf                 # Robot description (kinematics & inertia)
-|-- startup.m                       # Run once per session: sets MATLAB path (root + src/)
-|
-|-- src/
-|   |-- env/                        # Environment and configuration
-|   |   |-- benchmarkConfig.m       #   All parameters of an experiment (single source of truth)
-|   |   |-- setupSpaceRobotEnv.m    #   Worker-safe environment builder (writes the model parameters)
-|   |   |-- referenceTrajectory.m   #   Circular and piecewise-linear reference
-|   |   |-- localResetFunction.m    #   Episode reset (initial state, sensor noise)
-|   |   |-- upgradeConfig.m         #   Converts configurations of older agent files
-|   |   `-- collisionCheckWrapper.m #   Collision check called by the model at runtime
-|   |-- training/
-|   |   |-- runBenchmark.m          #   Main benchmark: 7 configurations x 10 seeds, then evaluation
-|   |   |-- runPartC.m              #   Stress tests, second path, ablation, sensitivity
-|   |   |-- partCJobs.m             #   Job and evaluation lists of these studies
-|   |   |-- runCampaign.m           #   Parallel training of a job list (resumable)
-|   |   |-- trainOne.m              #   Trains and saves one agent (one seed)
-|   |   |-- buildBenchmarkAgent.m   #   Default and optimized agent configurations
-|   |   |-- campaignStatus.m        #   Progress and remaining time of a campaign
-|   |   |-- progressLogger.m        #   Per-episode progress file during training
-|   |   |-- appendRunLog.m          #   Row in runs.csv per finished run
-|   |   |-- SpaceRobotDynamic.m     #   Earlier interactive training script (2025)
-|   |   `-- perAgent/               #   Earlier per-agent training scripts (2025)
-|   |-- kpi/                        # Evaluation
-|   |   |-- evaluateAgent.m         #   Deterministic evaluation of one agent (through the RL environment)
-|   |   |-- evaluateCampaign.m      #   Evaluates all agents of a campaign on the same initial states
-|   |   |-- evalInitStates.m        #   Fixed random initial states for evaluation
-|   |   |-- computeKPIsFromLogs.m   #   K1-K9 from the simulation logs
-|   |   |-- analyzeBenchmark.m      #   Robustness and performance tables, statistical tests
-|   |   |-- analyzeVariants.m       #   Comparison of several campaigns (ablation, sensitivity)
-|   |   |-- makeFigures.m           #   Regenerates all data-driven figures of the paper
-|   |   |-- calculate_kpi.m         #   Earlier interactive evaluation script (2025)
-|   |   `-- calculate_kpi_statistik.m # Earlier KPI statistics script (2025)
-|   |-- bo/                         # Bayesian hyperparameter optimization (used in 2025 for the optimized PPO)
-|   `-- utils/                      # parametrizeSpaceRobotModel, prepareWorker, runMeta, KreisbahnSR, checksUnits
-|
-|-- results/                        # One folder per campaign (benchmark_v2, twoseg, abl_*, sens_*, r24b_*)
-|   `-- <campaign>/
-|       |-- agents/                 #   Trained agents <AGENT>_<mode>_s<seed>.mat (with cfg, stats, meta)
-|       |-- eval/                   #   <condition>.csv, one row per agent and evaluation episode
-|       |-- analysis/               #   Tables (CSV and LaTeX) and test results
-|       |-- progress/               #   Per-episode training progress (local only, not versioned)
-|       |-- runs.csv                #   Wall-clock time of each run
-|       `-- campaign.mat            #   Job list
-|   `-- analysis_partC/             # Ablation, sensitivity, and ranking tables
-|
-|-- models/                         # verify_reward.slx, verify_tau.slx (verification models)
-|-- SavedAgents/                    # Agents and BO results of the 2025 study (earlier model version)
-`-- Figures/                        # Figures for the README
+<p align="center">
+  <img src="Figures/readme/coupling.gif" alt="Joint motion planned for a fixed base, executed on the free-floating robot" width="100%"/>
+</p>
+
+**Figure 3.** Dynamic coupling. The translucent robot executes a joint trajectory planned for a *fixed* base, which tracks the reference exactly. Applied to the free-floating robot, the same joint trajectory rotates the base by 13°, and the end effector ends 83 cm from the target. The joints follow the trajectory ideally; the base motion is obtained from momentum conservation, which reproduces the Simscape base trajectory to within 0.01 mm. The figure illustrates the coupling and is not a baseline of the study.
+
+## 2. Method
+
+### 2.1 Simulation environment
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Figures/readme/pipeline_dark.png"/>
+    <img src="Figures/readme/pipeline_light.png" alt="Closed loop of agent and environment" width="95%"/>
+  </picture>
+</p>
+
+**Figure 4.** Closed loop. The robot is described in [`SpaceRobot.urdf`](SpaceRobot.urdf) and simulated in Simscape Multibody with zero gravity; the base is attached to the world by an unactuated 6-DOF joint. The agent acts every 0.1 s; the plant is integrated with a fixed step of 0.01 s.
+
+The observation $\mathbf{o}_t \in \mathbb{R}^{23}$ contains the end-effector position and velocity errors $\mathbf{e}_p, \mathbf{e}_v$, the linear and angular base velocities $\mathbf{v}_b, \boldsymbol{\omega}_b$, the joint positions and velocities $\mathbf{q}, \dot{\mathbf{q}}$, and the base orientation error $\mathbf{e}_\mathrm{ori}$. The action $\mathbf{a}_t = \boldsymbol{\tau}_t \in [-2, 2]^4$ N m is the vector of joint torques.
+
+### 2.2 Reward
+
+```math
+r_t = \frac{1}{C}\left(r^\mathrm{prog}_t + r^\mathrm{bonus}_t - c_t\right),
+\qquad
+r^\mathrm{prog}_t = k_p \max\!\left(0,\ \|\mathbf{e}_{p,t-1}\| - \|\mathbf{e}_{p,t}\|\right),
+\qquad
+r^\mathrm{bonus}_t = k_b \exp\!\left(-\|\mathbf{e}_{p,t}\|^2/\sigma^2\right),
 ```
 
-Each agent file stores the full configuration, the training statistics, the Git commit, and a checksum of the model, so every result can be traced to the code that produced it.
+```math
+c_t = W_p\|\mathbf{e}_p\|^2 + W_v\|\mathbf{e}_v\|^2 + W_\mathrm{ori}\|\mathbf{e}_\mathrm{ori}\|^2 + W_\omega\|\boldsymbol{\omega}_b\|^2 + W_{v_b}\|\mathbf{v}_b\|^2 + W_u\|\boldsymbol{\tau}_t\|^2 + W_\Delta\|\boldsymbol{\tau}_t - \boldsymbol{\tau}_{t-1}\|^2 .
+```
 
-## Getting Started
+An episode terminates on a detected contact, a joint-limit violation (±85° for joint 1, ±170° for joints 2–4), an end-effector error above 10 m, or a non-finite signal. The terminal reward $r_k = -(N - k + 1)$ with $N = 85$ charges −1 for the terminal step and for every remaining step, so that early termination cannot reduce the accumulated cost.
 
-### Requirements
+**Table 1.** Reward parameters (`benchmarkConfig`).
 
-| Product | Required | Notes |
-|---------|:--------:|-------|
-| MATLAB, Simulink | R2026a | Results were produced with R2026a |
-| Simscape Multibody | yes | Robot dynamics |
-| Reinforcement Learning Toolbox | yes | Agents, training, environment |
-| Parallel Computing Toolbox | yes | Parallel training and evaluation (`Workers = 0` runs serially) |
-| Statistics and Machine Learning Toolbox | yes | Statistical tests, box plots, Bayesian optimization |
-| Robotics System Toolbox | yes | URDF import and collision check |
-| Simulink Design Verifier | optional | Offline torque-bound check only |
+| $W_p$ | $W_v$ | $W_\mathrm{ori}$ | $W_\omega$ | $W_{v_b}$ | $W_u$ | $W_\Delta$ | $k_p$ | $k_b$ | $\sigma$ | $C$ |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| 150 | 25 | 200 | 8 | 2 | 0.02 | 0.06 | 10 | 0.05 | 0.02 m | 500 |
 
-> **Set up the path first.** Open MATLAB with the project root as the current folder and run
-> `startup` once per session. This adds the root and all `src/` subfolders to the MATLAB path.
+### 2.3 Algorithms and training protocol
 
-### Reproducing the Results
+| | On-policy | Off-policy |
+|---|---|---|
+| **Stochastic policy** | PG (REINFORCE) [3], TRPO [4], PPO [5] | SAC [6] |
+| **Deterministic policy** | — | DDPG [7], TD3 [8] |
+
+- **Default configurations.** All six agents use the MATLAB R2026a default hyperparameters and default networks with two hidden layers of 128 units.
+- **Tuned PPO.** A PPO configuration found by Bayesian optimization: Gaussian policy and value network with 2 × 128 ReLU units, actor/critic learning rates $10^{-3}$ / $5 \cdot 10^{-4}$, $\gamma = 0.995$, experience horizon 1024, mini-batch 256, 10 epochs, entropy weight $10^{-3}$.
+- **Training.** 1000 episodes per run, initial joint angles drawn uniformly within ±1°, **10 seeds** per configuration (70 runs). Every agent file stores the configuration, the Git commit, and a checksum of the model.
+
+### 2.4 Evaluation protocol and statistics
+
+Each trained agent is evaluated deterministically on 31 episodes: one from the nominal pose and 30 from fixed random initial states within ±1°, identical for all agents. A run is **successful** if none of its 31 episodes terminates. Reliability is reported over all runs; accuracy only over the successful runs, with per-run KPIs averaged over the 30 random episodes:
+
+```math
+K_2 = \frac{1}{M}\sum_{j=1}^{M} \|\mathbf{e}_p(t_j)\|^2 ,
+\qquad
+K_4 = \frac{1}{M}\sum_{j=1}^{M} \|\mathbf{e}_\mathrm{ori}(t_j)\| ,
+```
+
+with $M$ samples of 0.01 s per episode. Success counts are compared with Fisher's exact test, KPIs with the Mann–Whitney U test on the seed level (one value per run; only configurations with at least four successful runs), both against TRPO with Holm correction. All nine KPIs are listed in [`results/benchmark_v2/analysis/`](results/benchmark_v2/analysis/).
+
+## 3. Results
+
+### 3.1 Reliability
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Figures/readme/results_dark.png"/>
+    <img src="Figures/readme/results_light.png" alt="Reliability and accuracy" width="100%"/>
+  </picture>
+</p>
+
+**Figure 5.** (a) Share of successful runs with 95 % Clopper–Pearson intervals (10 seeds each). (b) $K_2$ of every successful run; bars mark the median.
+
+Only TRPO among the default configurations succeeds in all ten runs, as does the tuned PPO. The success rate of TRPO is significantly higher than that of PG ($p = 0.0036$), default PPO ($p = 0.012$), and DDPG ($p = 0.033$); against TD3 ($p = 0.065$) and SAC ($p = 0.087$) the difference is not significant (Fisher's exact test, Holm-corrected over the five default agents). For the default agents, success depends on the seed: identical algorithms and hyperparameters either learn the task or terminate most of their evaluation episodes (Figure 6).
+
+### 3.2 Tracking accuracy
+
+**Table 2.** Accuracy of the successful runs (mean ± standard deviation over runs) and training time per run.
+
+| Configuration | Successful runs | $K_2$ (m²) | $K_4$ | Training time (min) |
+|---|:---:|:---:|:---:|:---:|
+| PPO (tuned) | 10/10 | **0.0041 ± 0.0023** | **0.021 ± 0.016** | 9.2 ± 0.6 |
+| TRPO | 10/10 | 0.0145 ± 0.0196 | 0.026 ± 0.009 | 11.3 ± 0.7 |
+| SAC | 6/10 | 0.2168 ± 0.1098 | 0.144 ± 0.092 | 35.2 ± 0.4 |
+| TD3 | 5/10 | 0.0886 ± 0.0560 | 0.098 ± 0.080 | 29.1 ± 1.4 |
+| DDPG | 4/10 | 0.1599 ± 0.0919 | 0.353 ± 0.171 | 24.3 ± 0.2 |
+| PPO | 3/10 | 0.0134 ± 0.0081 | 0.050 ± 0.014 | 8.4 ± 0.7 |
+| PG | 2/10 | 0.0177 ± 0.0036 | 0.030 ± 0.011 | 6.9 ± 1.3 |
+
+The tuned PPO attains the lowest mean tracking error, about a factor of 3.5 below TRPO. With ten runs each, the difference is not significant ($K_2$: $p = 0.089$; $K_4$: $p = 0.045$ uncorrected; none of the seven tested KPIs is significant after Holm correction). The successful runs of SAC, TD3, and DDPG track significantly less accurately than TRPO ($K_2$, Holm-corrected $p < 0.01$). Default PPO and PG were not tested because they have fewer than four successful runs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Figures/readme/paths_dark.png"/>
+    <img src="Figures/readme/paths_light.png" alt="End-effector paths of all trained agents" width="100%"/>
+  </picture>
+</p>
+
+**Figure 6.** End-effector paths of all 70 trained agents from the nominal start pose, one line per seed. Crosses mark terminated episodes, mostly at joint limits.
+
+### 3.3 Robustness to unseen perturbations
+
+All 70 agents were re-evaluated under conditions not seen in training, without retraining.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Figures/readme/stress_dark.png"/>
+    <img src="Figures/readme/stress_light.png" alt="Successful runs under perturbations" width="90%"/>
+  </picture>
+</p>
+
+**Figure 7.** Number of successful runs (out of 10) per configuration and test condition. Sensor noise: Gaussian, standard deviation 0.005, on all observations. Disturbance: 2 N m on joints 1 and 2 for 0.5 s. Inertial parameters: masses, inertias, and joint damping scaled by 1.5. Combined: all perturbations at once.
+
+TRPO and the tuned PPO remain successful in every run under every condition.
+
+### 3.4 Second reference path and reward design
+
+- **Piecewise-linear path.** Retrained with 10 seeds and unchanged hyperparameters and reward weights, the tuned PPO and TRPO succeed in 10/10 runs and default PPO in 1/10. The tuned PPO again attains a lower tracking error than TRPO ($K_2$ = 0.0059 vs. 0.0125 m²), but the difference is not significant after Holm correction over the seven tested KPIs (uncorrected Mann–Whitney $p$ between 0.026 and 0.038 for $K_1$ to $K_3$).
+- **Reward ablation and sensitivity** (5 seeds per variant). The weights $W_p$ and $W_\mathrm{ori}$ have the largest effect. The ranking of TRPO, PPO, and SAC by $K_2$ is unchanged when these weights are halved or doubled ([`results/analysis_partC/`](results/analysis_partC/)).
+
+## 4. Safety monitoring
+
+| Monitor | Mechanism | Action |
+|---|---|---|
+| Contact | Minimum distance between non-adjacent bodies from the URDF collision geometry, every agent step | Warning below $d_\mathrm{safe} = 2$ cm; on contact, torques set to zero and episode terminated |
+| Joint limits | ±85° (joint 1), ±170° (joints 2–4) | Episode terminated |
+| Momentum | Total linear momentum of the system, as a physical consistency check | Logged; below $10^{-6}$ N s for TRPO and tuned PPO |
+| Torque bound (offline) | Simulink Design Verifier on a simplified model with a worst-case plant abstraction ([`models/verify_tau.slx`](models/verify_tau.slx)) | No counterexample for $\lvert\tau_i\rvert \le \tau_\mathrm{max}$ |
+
+## 5. Limitations
+
+- **Simulation only.** No hardware experiments; sim-to-real transfer is not addressed.
+- **Planar task.** All joint axes are parallel, so the motion is planar; one robot, one torque limit, and two reference paths are studied.
+- **Unequal tuning effort.** Five algorithms run with default hyperparameters, and only PPO is tuned. The comparison ranks default configurations; it does not show which algorithm performs best after tuning.
+- **Sample size.** Ten seeds give wide confidence intervals on success rates (Figure 5a), and accuracy is compared on as few as two successful runs for some configurations.
+- **No classical baseline.** The study compares RL algorithms with each other, not with model-based controllers.
+- **Runtime monitoring, not verification.** The monitors detect violations and terminate the episode; closed-loop stability, task completion, and collision avoidance of the full model are not formally verified.
+- **Narrow initial-state distribution.** Training and evaluation start within ±1° of the nominal pose.
+
+## 6. Reproducing the results
+
+The code requires MATLAB R2026a with Simulink, Simscape Multibody, and the Reinforcement Learning, Parallel Computing, Statistics and Machine Learning, and Robotics System Toolboxes. Simulink Design Verifier is only needed for the offline torque-bound check.
 
 ```matlab
-startup
-runBenchmark      % main benchmark: 70 training runs + evaluation + analysis
-runPartC          % stress tests, piecewise-linear path, ablation, sensitivity
+startup            % adds the project root and src/ to the path (once per session)
+runBenchmark       % main benchmark: 70 training runs, evaluation, analysis
+runPartC           % stress tests, piecewise-linear path, reward ablation and sensitivity
+makeFigures        % data-driven figures of the paper
+makeReadmeMedia    % figures and animations of this page
 ```
 
-Both scripts are resumable. Finished runs and existing evaluation files are skipped, so after an interruption the same call continues where it stopped. The 70 training runs of the main benchmark add up to about 21 h, or about 3.5 h with 6 parallel workers.
+The campaign scripts are resumable; finished runs and evaluation files are skipped. The 70 training runs take about 21 h in total, or about 3.5 h with six parallel workers. Progress can be followed from a second session with `campaignStatus("benchmark_v2")`.
 
-Progress can be checked from a second MATLAB session:
-
-```matlab
-startup
-campaignStatus("benchmark_v2")
-```
-
-### Analysis and Figures
+<details>
+<summary><b>Analysis and single-agent evaluation</b></summary>
+<br/>
 
 ```matlab
 R = analyzeBenchmark("benchmark_v2");                          % nominal conditions
 R = analyzeBenchmark("benchmark_v2", Condition="noise");       % one stress test
 T = analyzeVariants(["abl_wp0","abl_wori0"], ["W_p = 0","W_ori = 0"], Seeds=0:4);
-makeFigures(OutDir="Figures/new")                              % all data-driven figures
-```
 
-### Training and Evaluating a Single Agent
-
-```matlab
 f = trainOne("PPO", "optimized", 0, Campaign="test");          % results/test/agents/PPO_optimized_s0.mat
 Q = [zeros(4,1), evalInitStates(30, 1.0, 2026)];               % nominal pose + 30 random initial states
 T = evaluateAgent(f, Q);                                       % one row per episode with K1-K9
 T = evaluateAgent(f, Q, Condition="reduced_sat", Config=struct('tau_sat_scale', 0.75));
 ```
 
-Evaluation runs through the RL environment. A plain `sim('SpaceRobot')` ignores the isDone signal and would not terminate an episode on a contact or joint-limit violation.
+Evaluation runs through the RL environment. A plain `sim('SpaceRobot')` ignores the isDone signal and does not terminate an episode on a contact or joint-limit violation. All parameters are set in `benchmarkConfig`; single values can be overridden, e.g. `benchmarkConfig('traj', "linear", 'reward.wori', 400)`.
 
-### Simulation Parameters
+</details>
+
+<details>
+<summary><b>Model details</b></summary>
+<br/>
+
+| Body | Mass | Principal moments of inertia |
+|------|:----:|:----------------------------:|
+| Base (1 m cube) | 30 kg | 6 kg m² |
+| Each arm link (1 m, radius 5 cm) | 2 kg | 0.2 kg m² (about the center of mass) |
+
+These are the totals of each body. In the Simulink model, part of the mass sits in the visual geometry blocks, so `setupSpaceRobotEnv` splits the totals between the inertia and the geometry blocks (`benchmarkConfig`, `cfg.version = 2`). Agent files of the earlier configuration are converted by `upgradeConfig`.
 
 | Parameter | Value |
 |-----------|-------|
-| Solver step (fixed-step, ode4) | 0.01 s |
-| Agent decision interval | 0.1 s |
-| Episode duration | 8.5 s (85 agent steps) |
-| Circular trajectory radius | 0.5 m |
-| Torque limit τ_max | 2 N m |
-| Collision threshold d_safe | 2 cm |
-| Training episodes per run | 1000 |
-| Seeds per configuration | 10 (5 for ablation and sensitivity) |
-| Evaluation episodes per run | 31 (1 nominal + 30 random within ±1°) |
+| Solver | fixed-step ode4, 0.01 s |
+| Agent sample time | 0.1 s |
+| Episode | 8.5 s (85 agent steps) |
+| Reference | half circle, $r = 0.5$ m, center (4, 0) m |
+| Torque limit | 2 N m |
+| Joint damping | 1.5 N m s/rad |
+| Contact warning distance | 2 cm |
 
-All parameters are set in `benchmarkConfig`. Individual values can be overridden, for example `benchmarkConfig('traj', "linear", 'reward.wori', 400)`.
+</details>
+
+<details>
+<summary><b>Repository structure</b></summary>
+
+```
+space-robot-rl/
+|-- SpaceRobot.slx                  # Simulink model (robot, RL environment, monitors)
+|-- SpaceRobot.urdf                 # Robot description (kinematics and inertia)
+|-- startup.m                       # Sets the MATLAB path (root + src/)
+|-- src/
+|   |-- env/                        # benchmarkConfig, setupSpaceRobotEnv, referenceTrajectory,
+|   |                               # localResetFunction, upgradeConfig, collisionCheckWrapper
+|   |-- training/                   # runBenchmark, runPartC, partCJobs, runCampaign, trainOne,
+|   |                               # buildBenchmarkAgent, campaignStatus, progressLogger, appendRunLog
+|   |-- kpi/                        # evaluateAgent, evaluateCampaign, evalInitStates,
+|   |                               # computeKPIsFromLogs, analyzeBenchmark, analyzeVariants, makeFigures
+|   |-- viz/                        # makeReadmeMedia (figures and animations of this page)
+|   |-- bo/                         # Bayesian hyperparameter optimization (tuned PPO)
+|   `-- utils/                      # parametrizeSpaceRobotModel, prepareWorker, runMeta, ...
+|-- results/<campaign>/             # benchmark_v2, twoseg, abl_*, sens_*, r24b_*
+|   |-- agents/                     # <AGENT>_<mode>_s<seed>.mat (with cfg, stats, meta)
+|   |-- eval/                       # <condition>.csv, one row per agent and evaluation episode
+|   |-- analysis/                   # tables (CSV, LaTeX) and test results
+|   `-- runs.csv                    # wall-clock time of each run
+|-- results/analysis_partC/         # ablation, sensitivity, and ranking tables
+|-- models/                         # verify_reward.slx, verify_tau.slx (verification models)
+|-- SavedAgents/                    # agents and BO results of the 2025 study (earlier model version)
+`-- Figures/                        # figures (readme/: generated by makeReadmeMedia)
+```
+
+`src/training/SpaceRobotDynamic.m`, `src/training/perAgent/`, `src/kpi/calculate_kpi*.m`, and `SavedAgents/` belong to the earlier 2025 study and are kept for reference.
+
+</details>
 
 ## Citation
 
-The paper is currently under review. If you use this work, please cite:
-
 ```bibtex
-@unpublished{ermisch2026benchmarking,
-  title  = {Benchmarking Deep Reinforcement Learning for Cartesian Path Tracking
-            of Free-Floating Space Robot Manipulators},
-  author = {Ermisch, Patrick S. and Kaigom, Eric Guiffo},
-  note   = {Under review},
-  year   = {2026}
+@article{ermisch2026benchmarking,
+  title   = {Benchmarking Deep Reinforcement Learning With Runtime Safety Monitoring
+             for Cartesian Path Tracking of Free-Floating Space Robot Manipulators},
+  author  = {Ermisch, Patrick S. and Guiffo Kaigom, Eric},
+  journal = {IEEE Access},
+  year    = {2026},
+  doi     = {10.1109/ACCESS.2026.3757296}
 }
 ```
 
-## Author
+## References
 
-**Patrick S. Ermisch**
-Department of Computer Science & Engineering, Frankfurt University of Applied Sciences, Germany
+1. Y. Umetani and K. Yoshida, "Resolved motion rate control of space manipulators with generalized Jacobian matrix," *IEEE Trans. Robot. Autom.*, vol. 5, no. 3, pp. 303–314, 1989.
+2. S. Dubowsky and E. Papadopoulos, "The kinematics, dynamics, and control of free-flying and free-floating space robotic systems," *IEEE Trans. Robot. Autom.*, vol. 9, no. 5, pp. 531–543, 1993.
+3. R. J. Williams, "Simple statistical gradient-following algorithms for connectionist reinforcement learning," *Machine Learning*, vol. 8, pp. 229–256, 1992.
+4. J. Schulman, S. Levine, P. Moritz, M. I. Jordan, and P. Abbeel, "Trust region policy optimization," in *Proc. ICML*, 2015.
+5. J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, "Proximal policy optimization algorithms," arXiv:1707.06347, 2017.
+6. T. Haarnoja, A. Zhou, P. Abbeel, and S. Levine, "Soft actor-critic: Off-policy maximum entropy deep reinforcement learning with a stochastic actor," in *Proc. ICML*, 2018.
+7. T. P. Lillicrap et al., "Continuous control with deep reinforcement learning," in *Proc. ICLR*, 2016.
+8. S. Fujimoto, H. van Hoof, and D. Meger, "Addressing function approximation error in actor-critic methods," in *Proc. ICML*, 2018.
 
 ## License
 
-[![License: CC BY-ND 4.0](https://img.shields.io/badge/License-CC%20BY--ND%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nd/4.0/)
-
-This work is licensed under a [Creative Commons Attribution-NoDerivatives 4.0 International License](https://creativecommons.org/licenses/by-nd/4.0/). You are free to share and use this project (including commercially), but you may not distribute modified versions. Attribution is required.
+This work is licensed under the [Creative Commons Attribution-NoDerivatives 4.0 International License](https://creativecommons.org/licenses/by-nd/4.0/). It may be shared and used, including commercially, with attribution; modified versions may not be distributed.
