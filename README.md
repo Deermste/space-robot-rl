@@ -22,7 +22,7 @@
 
 ## Abstract
 
-With its thrusters switched off, a space robot has nothing to push against: every motion of the manipulator displaces and rotates the spacecraft base, and the end effector drifts away from its target. We study whether continuous-action deep reinforcement learning can learn Cartesian path tracking under this dynamic coupling, and how reliably. Six algorithms from the MATLAB Reinforcement Learning Toolbox (PPO, TRPO, PG, DDPG, TD3, SAC) are trained under identical conditions on a 4-DOF manipulator mounted on an unactuated base, simulated in Simscape Multibody, with ten seeds per configuration and runtime monitors for contacts and joint limits. With default hyperparameters, only TRPO completes all ten training runs without a terminated evaluation episode; the other agents fail in 40–80 % of the runs. A PPO configuration obtained by Bayesian optimization is equally reliable and attains the lowest tracking error, although the difference to TRPO is not significant on the seed level. Both reliable agents keep their success rate under sensor noise, reduced torque limits, disturbance torques, and perturbed inertial parameters without retraining.
+With its thrusters switched off, a space robot has nothing to push against: every motion of the manipulator displaces and rotates the spacecraft base, and the end effector drifts away from its target. We study whether continuous-action deep reinforcement learning can learn Cartesian path tracking under this dynamic coupling, and how reliably. Six algorithms from the MATLAB Reinforcement Learning Toolbox (PPO, TRPO, PG, DDPG, TD3, SAC) are trained under identical conditions on a 4-DOF manipulator mounted on an unactuated base, simulated in Simscape Multibody, with ten seeds per configuration and runtime monitors for contacts and joint limits. With default hyperparameters, only TRPO completes all ten training runs without a terminated evaluation episode; the other agents fail in 40–80 % of the runs. A PPO configuration tuned in a coordinate-wise grid search is equally reliable and attains the lowest tracking error, although the difference to TRPO is not significant on the seed level. Both reliable agents keep their success rate under sensor noise, reduced torque limits, disturbance torques, and perturbed inertial parameters without retraining.
 
 ## 1. Problem formulation
 
@@ -96,7 +96,7 @@ An episode terminates on a detected contact, a joint-limit violation (±85° for
 | **Deterministic policy** | — | DDPG [7], TD3 [8] |
 
 - **Default configurations.** All six agents use the MATLAB R2026a default hyperparameters and default networks with two hidden layers of 128 units.
-- **Tuned PPO.** A PPO configuration found by Bayesian optimization: Gaussian policy and value network with 2 × 128 ReLU units, actor/critic learning rates $10^{-3}$ / $5 \cdot 10^{-4}$, $\gamma = 0.995$, experience horizon 1024, mini-batch 256, 10 epochs, entropy weight $10^{-3}$.
+- **Tuned PPO.** A PPO configuration from a coordinate-wise grid search (one training run per candidate, carried out on an earlier version of the model): Gaussian policy and value network with 2 × 128 ReLU units and no tanh layer on the policy mean, actor/critic learning rates $10^{-3}$ / $5 \cdot 10^{-4}$, $\gamma = 0.995$, experience horizon 1024, mini-batch 256, 10 epochs, entropy weight $10^{-3}$, gradient threshold 1.
 - **Training.** 1000 episodes per run, initial joint angles drawn uniformly within ±1°, **10 seeds** per configuration (70 runs). Every agent file stores the configuration, the Git commit, and a checksum of the model.
 
 ### 2.4 Evaluation protocol and statistics
@@ -169,7 +169,7 @@ TRPO and the tuned PPO remain successful in every run under every condition.
 ### 3.4 Second reference path and reward design
 
 - **Piecewise-linear path.** Retrained with 10 seeds and unchanged hyperparameters and reward weights, the tuned PPO and TRPO succeed in 10/10 runs and default PPO in 1/10. The tuned PPO again attains a lower tracking error than TRPO ($K_2$ = 0.0059 vs. 0.0125 m²), but the difference is not significant after Holm correction over the seven tested KPIs (uncorrected Mann–Whitney $p$ between 0.026 and 0.038 for $K_1$ to $K_3$).
-- **Reward ablation and sensitivity** (5 seeds per variant). The weights $W_p$ and $W_\mathrm{ori}$ have the largest effect. The ranking of TRPO, PPO, and SAC by $K_2$ is unchanged when these weights are halved or doubled ([`results/analysis_partC/`](results/analysis_partC/)).
+- **Reward ablation and sensitivity** (5 seeds per variant). The weights $W_p$ and $W_\mathrm{ori}$ have the largest effect. When these weights are halved or doubled, TRPO succeeds in every run and keeps the lowest tracking error of TRPO, default PPO, and SAC; the order of default PPO and SAC changes between the variants and rests on few successful runs ([`results/analysis_partC/`](results/analysis_partC/)).
 
 ## 4. Safety monitoring
 
@@ -178,7 +178,7 @@ TRPO and the tuned PPO remain successful in every run under every condition.
 | Contact | Minimum distance between non-adjacent bodies from the URDF collision geometry, every agent step | Warning below $d_\mathrm{safe} = 2$ cm; on contact, torques set to zero and episode terminated |
 | Joint limits | ±85° (joint 1), ±170° (joints 2–4) | Episode terminated |
 | Momentum | Total linear momentum of the system, as a physical consistency check | Logged; below $10^{-6}$ N s for TRPO and tuned PPO |
-| Torque bound (offline) | Simulink Design Verifier on a simplified model with a worst-case plant abstraction ([`models/verify_tau.slx`](models/verify_tau.slx)) | No counterexample for $\lvert\tau_i\rvert \le \tau_\mathrm{max}$ |
+| Torque bound (offline) | Simulink Design Verifier on the torque saturation of the actuation path with an unconstrained input; policy and plant are not part of the model ([`models/verify_tau.slx`](models/verify_tau.slx)) | No counterexample for $\lvert\tau_i\rvert \le \tau_\mathrm{max}$ |
 
 ## 5. Limitations
 
@@ -262,7 +262,7 @@ space-robot-rl/
 |   |-- kpi/                        # evaluateAgent, evaluateCampaign, evalInitStates,
 |   |                               # computeKPIsFromLogs, analyzeBenchmark, analyzeVariants, makeFigures
 |   |-- viz/                        # makeReadmeMedia (figures and animations of this page)
-|   |-- bo/                         # Bayesian hyperparameter optimization (tuned PPO)
+|   |-- bo/                         # Bayesian hyperparameter optimization scripts
 |   `-- utils/                      # parametrizeSpaceRobotModel, prepareWorker, runMeta, ...
 |-- results/<campaign>/             # benchmark_v2, twoseg, abl_*, sens_*, r24b_*
 |   |-- agents/                     # <AGENT>_<mode>_s<seed>.mat (with cfg, stats, meta)
@@ -287,6 +287,7 @@ space-robot-rl/
              for Cartesian Path Tracking of Free-Floating Space Robot Manipulators},
   author  = {Ermisch, Patrick S. and Guiffo Kaigom, Eric},
   journal = {IEEE Access},
+  volume  = {14},
   year    = {2026},
   doi     = {10.1109/ACCESS.2026.3757296}
 }
